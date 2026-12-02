@@ -116,23 +116,84 @@ class DSRA_Shipping extends WC_Shipping_Method {
 			$from_postcode = get_option( 'woocommerce_store_postcode' );
 		}
 
-		list( $weight, $length, $width, $height ) = $this->get_package_dimensions( $package );
+		if ( 'AU' === $country && ( empty( $to_postcode ) || empty( $from_postcode ) ) ) {
+			$this->maybe_fallback( $package );
+			return;
+		}
 
-		$api = $this->get_api( $from_postcode );
+		$parcels = $this->get_parcels( $package, $country );
 
-		if ( 'AU' === $country ) {
-			if ( empty( $to_postcode ) || empty( $from_postcode ) ) {
+		// Guard against an unexpectedly large parcel plan, which would mean one
+		// slow API call per shape inside checkout.
+		$max_queries = (int) apply_filters( 'dsra_max_parcel_queries', 12 );
+		if ( count( $parcels ) > $max_queries ) {
+			$this->log( sprintf( 'Parcel plan has %d shapes (limit %d); using fallback.', count( $parcels ), $max_queries ) );
+			$this->maybe_fallback( $package );
+			return;
+		}
+
+		$this->log_parcel_plan( $parcels, $country, $to_postcode );
+
+		$api    = $this->get_api( $from_postcode );
+		$totals = null;
+
+		foreach ( $parcels as $parcel ) {
+			if ( 'AU' === $country ) {
+				$services = $api->domestic_services( $from_postcode, $to_postcode, $parcel['weight'], $parcel['length'], $parcel['width'], $parcel['height'] );
+			} else {
+				$services = $api->international_services( $country, $parcel['weight'] );
+			}
+
+			// If any parcel cannot be quoted, the whole order cannot be, so fall back.
+			if ( is_wp_error( $services ) || empty( $services ) ) {
 				$this->maybe_fallback( $package );
 				return;
 			}
-			$services = $api->domestic_services( $from_postcode, $to_postcode, $weight, $length, $width, $height );
-		} else {
-			$services = $api->international_services( $country, $weight );
+
+			$count = isset( $parcel['count'] ) ? max( 1, (int) $parcel['count'] ) : 1;
+
+			$map = array();
+			foreach ( $services as $service ) {
+				$map[ $service['code'] ] = $service;
+			}
+
+			if ( null === $totals ) {
+				$totals = array();
+				foreach ( $map as $code => $service ) {
+					$totals[ $code ] = array(
+						'name' => $service['name'],
+						'base' => (float) $service['price'] * $count,
+					);
+				}
+			} else {
+				foreach ( $totals as $code => $data ) {
+					if ( isset( $map[ $code ] ) ) {
+						$totals[ $code ]['base'] += (float) $map[ $code ]['price'] * $count;
+					} else {
+						// Keep only services that every parcel offers.
+						unset( $totals[ $code ] );
+					}
+				}
+			}
+
+			if ( empty( $totals ) ) {
+				break;
+			}
 		}
 
-		if ( is_wp_error( $services ) || empty( $services ) ) {
+		if ( empty( $totals ) ) {
 			$this->maybe_fallback( $package );
 			return;
+		}
+
+		// Flatten the aggregated totals back into the service-list shape.
+		$services = array();
+		foreach ( $totals as $code => $data ) {
+			$services[] = array(
+				'code'  => $code,
+				'name'  => $data['name'],
+				'price' => $data['base'],
+			);
 		}
 
 		$services = $this->filter_services( $services );
@@ -209,19 +270,32 @@ class DSRA_Shipping extends WC_Shipping_Method {
 	}
 
 	/**
-	 * Determine total weight (kg) and parcel dimensions (cm) for a package.
+	 * Build the parcel plan for a package: the list of parcels to quote.
 	 *
-	 * @param array $package Shipping package.
-	 * @return array [ weight, length, width, height ]
+	 * Expands the cart into individual units (in AusPost units: kg / cm), then
+	 * packs them into parcels that each fit the configured Australia Post limits.
+	 * When splitting is disabled the whole cart is returned as a single parcel,
+	 * which reproduces the original behaviour.
+	 *
+	 * @param array  $package Shipping package.
+	 * @param string $country Uppercase destination country code.
+	 * @return array[] Parcels, each [ 'weight', 'length', 'width', 'height', 'count' ].
 	 */
-	protected function get_package_dimensions( $package ) {
+	protected function get_parcels( $package, $country ) {
+		$is_domestic      = ( 'AU' === $country );
 		$use_product_dims = 'yes' === DSRA_Settings::get( 'use_product_dimensions', 'yes' );
+		$split            = 'yes' === DSRA_Settings::get( 'split_parcels', 'yes' );
+		$default_weight   = (float) DSRA_Settings::get( 'default_weight', 0.5 );
 
-		$total_weight = 0.0;
-		$max_length   = 0.0;
-		$max_width    = 0.0;
-		$sum_height   = 0.0;
-		$has_dims     = true;
+		$box = array(
+			'length' => max( (float) DSRA_Settings::get( 'default_length', 20 ), 1 ),
+			'width'  => max( (float) DSRA_Settings::get( 'default_width', 15 ), 1 ),
+			'height' => max( (float) DSRA_Settings::get( 'default_height', 10 ), 1 ),
+		);
+
+		// Expand the cart into individual units, converted to AusPost units (kg / cm).
+		$units    = array();
+		$has_dims = true;
 
 		if ( ! empty( $package['contents'] ) ) {
 			foreach ( $package['contents'] as $item ) {
@@ -229,59 +303,215 @@ class DSRA_Shipping extends WC_Shipping_Method {
 					continue;
 				}
 				$product = $item['data'];
-				$qty     = isset( $item['quantity'] ) ? (int) $item['quantity'] : 1;
-
 				if ( ! $product->needs_shipping() ) {
 					continue;
 				}
+				$qty = isset( $item['quantity'] ) ? max( 1, (int) $item['quantity'] ) : 1;
 
-				$total_weight += (float) $product->get_weight() * $qty;
+				$uw  = wc_get_weight( (float) $product->get_weight(), 'kg' );
+				$ul  = wc_get_dimension( (float) $product->get_length(), 'cm' );
+				$uwd = wc_get_dimension( (float) $product->get_width(), 'cm' );
+				$uh  = wc_get_dimension( (float) $product->get_height(), 'cm' );
 
-				if ( $use_product_dims ) {
-					$l = (float) $product->get_length();
-					$w = (float) $product->get_width();
-					$h = (float) $product->get_height();
+				if ( $ul <= 0 || $uwd <= 0 || $uh <= 0 ) {
+					$has_dims = false;
+				}
 
-					if ( $l <= 0 || $w <= 0 || $h <= 0 ) {
-						$has_dims = false;
-					}
-
-					$max_length  = max( $max_length, $l );
-					$max_width   = max( $max_width, $w );
-					$sum_height += $h * $qty;
+				for ( $i = 0; $i < $qty; $i++ ) {
+					$units[] = array(
+						'weight' => $uw,
+						'length' => $ul,
+						'width'  => $uwd,
+						'height' => $uh,
+					);
 				}
 			}
 		}
 
-		// Convert from the store's units to AusPost units (kg / cm).
-		$total_weight = wc_get_weight( $total_weight, 'kg' );
-
-		$default_weight = (float) DSRA_Settings::get( 'default_weight', 0.5 );
-		if ( $total_weight <= 0 ) {
-			$total_weight = $default_weight > 0 ? $default_weight : 0.2;
+		if ( empty( $units ) ) {
+			return array(
+				array(
+					'weight' => $default_weight > 0 ? $default_weight : 0.2,
+					'length' => $box['length'],
+					'width'  => $box['width'],
+					'height' => $box['height'],
+					'count'  => 1,
+				),
+			);
 		}
 
-		if ( $use_product_dims && $has_dims && $max_length > 0 ) {
-			$length = wc_get_dimension( $max_length, 'cm' );
-			$width  = wc_get_dimension( $max_width, 'cm' );
-			$height = wc_get_dimension( $sum_height, 'cm' );
+		// Dimensions are only usable domestically and only when every item has them.
+		$use_dims = $is_domestic && $use_product_dims && $has_dims;
+
+		if ( ! $split ) {
+			// One parcel for the whole cart: effectively unlimited caps.
+			return self::pack_units( $units, $use_dims, (float) PHP_INT_MAX, 0.0, 0.0, $box, $default_weight );
+		}
+
+		if ( $is_domestic ) {
+			$max_weight  = (float) DSRA_Settings::get( 'max_parcel_weight', 22 );
+			$max_length  = (float) DSRA_Settings::get( 'max_parcel_length', 105 );
+			$max_vol_m3  = (float) DSRA_Settings::get( 'max_parcel_volume', 0.25 );
+			$max_vol_cm3 = $max_vol_m3 > 0 ? $max_vol_m3 * 1000000 : 0.0;
 		} else {
-			$length = (float) DSRA_Settings::get( 'default_length', 20 );
-			$width  = (float) DSRA_Settings::get( 'default_width', 15 );
-			$height = (float) DSRA_Settings::get( 'default_height', 10 );
+			// International parcels are capped at 20 kg; dimensions are not sent.
+			$configured  = (float) DSRA_Settings::get( 'max_parcel_weight', 22 );
+			$max_weight  = ( $configured > 0 && $configured < 20 ) ? $configured : 20.0;
+			$max_length  = 0.0;
+			$max_vol_cm3 = 0.0;
 		}
 
-		// Australia Post requires positive dimensions.
-		$length = max( $length, 1 );
-		$width  = max( $width, 1 );
-		$height = max( $height, 1 );
+		return self::pack_units( $units, $use_dims, $max_weight, $max_length, $max_vol_cm3, $box, $default_weight );
+	}
 
-		return array(
-			round( $total_weight, 3 ),
-			round( $length, 1 ),
-			round( $width, 1 ),
-			round( $height, 1 ),
-		);
+	/**
+	 * Pack a flat list of units into parcels within the given limits, grouping
+	 * identical parcels together.
+	 *
+	 * This is a pure function (no WordPress calls) so it can be unit-tested
+	 * directly. Parcels fill by stacking unit heights: length and width are the
+	 * largest unit in the parcel and height is the running sum. A new parcel is
+	 * started whenever adding the next unit would exceed the weight, longest-side
+	 * or volume limit. A limit of 0 disables that particular check. A single unit
+	 * larger than the limits still gets its own parcel (which the API then
+	 * rejects, triggering the fallback) rather than being dropped.
+	 *
+	 * @param array[] $units          Units, each [ 'weight'(kg), 'length', 'width', 'height'(cm) ].
+	 * @param bool    $use_dims       Size parcels from unit dimensions (false = default box, weight split only).
+	 * @param float   $max_weight     Max parcel weight (kg).
+	 * @param float   $max_length     Max parcel longest side (cm); 0 disables.
+	 * @param float   $max_volume_cm3 Max parcel volume (cubic cm); 0 disables.
+	 * @param array   $box            Default box [ 'length', 'width', 'height' ] (cm).
+	 * @param float   $default_weight Weight (kg) used when a parcel totals 0.
+	 * @return array[] Parcels, each [ 'weight', 'length', 'width', 'height', 'count' ].
+	 */
+	public static function pack_units( $units, $use_dims, $max_weight, $max_length, $max_volume_cm3, $box, $default_weight ) {
+		$max_weight = $max_weight > 0 ? (float) $max_weight : 22.0;
+
+		$parcels = array();
+		$current = null;
+
+		foreach ( $units as $unit ) {
+			$uw = isset( $unit['weight'] ) ? (float) $unit['weight'] : 0.0;
+
+			if ( $use_dims ) {
+				$ul  = max( (float) $unit['length'], 0.1 );
+				$uwd = max( (float) $unit['width'], 0.1 );
+				$uh  = max( (float) $unit['height'], 0.1 );
+			} else {
+				$ul  = (float) $box['length'];
+				$uwd = (float) $box['width'];
+				$uh  = (float) $box['height'];
+			}
+
+			if ( null !== $current ) {
+				$fits = ( $current['weight'] + $uw ) <= $max_weight;
+
+				if ( $fits && $use_dims ) {
+					$new_length = max( $current['length'], $ul );
+					$new_width  = max( $current['width'], $uwd );
+					$new_height = $current['height'] + $uh;
+
+					if ( $max_length > 0 && max( $new_length, $new_width, $new_height ) > $max_length ) {
+						$fits = false;
+					}
+					if ( $fits && $max_volume_cm3 > 0 && ( $new_length * $new_width * $new_height ) > $max_volume_cm3 ) {
+						$fits = false;
+					}
+				}
+
+				if ( ! $fits ) {
+					$parcels[] = $current;
+					$current   = null;
+				}
+			}
+
+			if ( null === $current ) {
+				$current = array(
+					'weight' => 0.0,
+					'length' => $use_dims ? 0.0 : (float) $box['length'],
+					'width'  => $use_dims ? 0.0 : (float) $box['width'],
+					'height' => $use_dims ? 0.0 : (float) $box['height'],
+				);
+			}
+
+			$current['weight'] += $uw;
+			if ( $use_dims ) {
+				$current['length']  = max( $current['length'], $ul );
+				$current['width']   = max( $current['width'], $uwd );
+				$current['height'] += $uh;
+			}
+		}
+
+		if ( null !== $current ) {
+			$parcels[] = $current;
+		}
+
+		// Normalise each parcel and group identical shapes to minimise API calls.
+		$grouped = array();
+		foreach ( $parcels as $parcel ) {
+			$weight = round( $parcel['weight'], 3 );
+			if ( $weight <= 0 ) {
+				$weight = $default_weight > 0 ? (float) $default_weight : 0.2;
+			}
+			$length = max( round( $parcel['length'], 1 ), 1 );
+			$width  = max( round( $parcel['width'], 1 ), 1 );
+			$height = max( round( $parcel['height'], 1 ), 1 );
+
+			$key = $weight . ':' . $length . ':' . $width . ':' . $height;
+
+			if ( isset( $grouped[ $key ] ) ) {
+				++$grouped[ $key ]['count'];
+			} else {
+				$grouped[ $key ] = array(
+					'weight' => $weight,
+					'length' => $length,
+					'width'  => $width,
+					'height' => $height,
+					'count'  => 1,
+				);
+			}
+		}
+
+		return array_values( $grouped );
+	}
+
+	/**
+	 * Log the parcel plan when debug logging is enabled.
+	 *
+	 * @param array[] $parcels     Parcel plan.
+	 * @param string  $country     Destination country code.
+	 * @param string  $to_postcode Destination postcode.
+	 */
+	protected function log_parcel_plan( $parcels, $country, $to_postcode ) {
+		if ( 'yes' !== DSRA_Settings::get( 'debug', 'no' ) ) {
+			return;
+		}
+		$lines = array();
+		foreach ( $parcels as $i => $parcel ) {
+			$lines[] = sprintf(
+				'#%d x%d %skg %sx%sx%scm',
+				$i + 1,
+				isset( $parcel['count'] ) ? (int) $parcel['count'] : 1,
+				$parcel['weight'],
+				$parcel['length'],
+				$parcel['width'],
+				$parcel['height']
+			);
+		}
+		$this->log( sprintf( 'Parcel plan (%s %s): %s', $country, $to_postcode, implode( ' | ', $lines ) ) );
+	}
+
+	/**
+	 * Write a debug message to the WooCommerce logger when debug is enabled.
+	 *
+	 * @param string $message Message to log.
+	 */
+	protected function log( $message ) {
+		if ( 'yes' !== DSRA_Settings::get( 'debug', 'no' ) || ! function_exists( 'wc_get_logger' ) ) {
+			return;
+		}
+		wc_get_logger()->debug( $message, array( 'source' => 'demfilz-shipping-rates-for-australia-post' ) );
 	}
 
 	/**

@@ -4,7 +4,7 @@ Tags: woocommerce, shipping, australia post, auspost, shipping rates
 Requires at least: 5.6
 Tested up to: 7.2
 Requires PHP: 7.2
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -31,6 +31,7 @@ Features:
 * Optional delivery-time estimate shown beside each service.
 * Optional "Remove GST" to strip the 10% GST from quoted prices.
 * Automatic parcel sizing from product dimensions, with a configurable default box.
+* Automatic parcel splitting: large or heavy orders are divided into multiple parcels that each fit the Australia Post limits (22kg, 105cm, 0.25 cubic metres) and the rates are added together, so big carts still get a quote instead of an empty checkout.
 * Handling fee and percentage markup.
 * Optional free-shipping threshold.
 * Optional fallback rate so checkout is never blocked if the API is unavailable.
@@ -101,7 +102,11 @@ You need a free Australia Post Developer Centre account to obtain a PAC API key.
 = Why are rates not showing? =
 Make sure (1) your credentials are saved and the "Test credentials" button succeeds,
 (2) an origin postcode is set, (3) the Australia Post method has been added to the
-customer's shipping zone, and (4) products have a weight.
+customer's shipping zone, and (4) products have a weight. For large or heavy orders,
+keep "Split large orders into multiple parcels" enabled (the default) so a cart that
+exceeds a single parcel's limits is still quoted; you can also enable the fallback rate
+so checkout is never blocked. Turn on Debug logging to see the parcel plan and any
+Australia Post error in WooCommerce > Status > Logs.
 
 = Are prices GST inclusive? =
 Australia Post domestic prices already include GST, so the method's tax status
@@ -114,6 +119,13 @@ defaults to "None" to avoid double-charging tax.
 3. Automatic parcel sizing from product dimensions, with a configurable default box.
 
 == Changelog ==
+
+= 1.1.0 =
+* New: automatic parcel splitting. Orders too heavy or too large for a single parcel are divided into several parcels that each fit the Australia Post limits (22kg, 105cm longest side, 0.25 cubic metres), quoted separately and added together, so large carts get a rate instead of "no shipping options".
+* New: "Split large orders into multiple parcels" setting (on by default) plus configurable maximum parcel weight, length and volume.
+* New: international orders are automatically capped at the 20kg per-parcel limit.
+* New: the parcel plan is written to the debug log when debug logging is enabled.
+* No change to small orders that already fit one parcel, or when splitting is turned off.
 
 = 1.0.0 =
 * Initial release.

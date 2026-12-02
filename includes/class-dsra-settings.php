@@ -273,7 +273,7 @@ class DSRA_Settings {
 			array(
 				'title' => __( 'Packaging', 'demfilz-shipping-rates-for-australia-post' ),
 				'type'  => 'title',
-				'desc'  => __( 'How the cart is measured for a rate request. Weights are summed across all items; dimensions are taken from products when available, otherwise the default box below is used. Dimensions are in centimetres.', 'demfilz-shipping-rates-for-australia-post' ),
+				'desc'  => __( 'How the cart is measured for a rate request. Dimensions come from products when every item has them, otherwise the default box below is used. Large orders are split into multiple parcels that each fit Australia Post limits. Dimensions are in centimetres.', 'demfilz-shipping-rates-for-australia-post' ),
 				'id'    => $p . 'section_pack',
 			),
 			array(
@@ -328,6 +328,52 @@ class DSRA_Settings {
 					'step' => '0.1',
 					'min'  => '0',
 				),
+			),
+			array(
+				'title'   => __( 'Split large orders into multiple parcels', 'demfilz-shipping-rates-for-australia-post' ),
+				'desc'    => __( 'When a cart is too heavy or large for a single parcel, split it into several that each fit Australia Post limits, then add up the rates. Recommended. Without this, large orders return no rates and checkout shows no shipping options.', 'demfilz-shipping-rates-for-australia-post' ),
+				'id'      => $p . 'split_parcels',
+				'type'    => 'checkbox',
+				'default' => 'yes',
+			),
+			array(
+				'title'             => __( 'Max parcel weight (kg)', 'demfilz-shipping-rates-for-australia-post' ),
+				'desc'              => __( 'Australia Post domestic parcels are limited to 22 kg. International is capped at 20 kg automatically.', 'demfilz-shipping-rates-for-australia-post' ),
+				'id'                => $p . 'max_parcel_weight',
+				'type'              => 'number',
+				'css'               => 'width:90px;',
+				'default'           => '22',
+				'custom_attributes' => array(
+					'step' => '0.1',
+					'min'  => '1',
+				),
+				'desc_tip'          => true,
+			),
+			array(
+				'title'             => __( 'Max parcel length (cm)', 'demfilz-shipping-rates-for-australia-post' ),
+				'desc'              => __( 'Longest side allowed per parcel. The Australia Post retail limit is 105 cm (contract customers may use 113 cm).', 'demfilz-shipping-rates-for-australia-post' ),
+				'id'                => $p . 'max_parcel_length',
+				'type'              => 'number',
+				'css'               => 'width:90px;',
+				'default'           => '105',
+				'custom_attributes' => array(
+					'step' => '1',
+					'min'  => '1',
+				),
+				'desc_tip'          => true,
+			),
+			array(
+				'title'             => __( 'Max parcel volume (cubic metres)', 'demfilz-shipping-rates-for-australia-post' ),
+				'desc'              => __( 'Australia Post refuses any parcel over 0.25 cubic metres, even within the weight and length limits. Set to 0 to disable this check.', 'demfilz-shipping-rates-for-australia-post' ),
+				'id'                => $p . 'max_parcel_volume',
+				'type'              => 'number',
+				'css'               => 'width:90px;',
+				'default'           => '0.25',
+				'custom_attributes' => array(
+					'step' => '0.01',
+					'min'  => '0',
+				),
+				'desc_tip'          => true,
 			),
 			array(
 				'type' => 'sectionend',

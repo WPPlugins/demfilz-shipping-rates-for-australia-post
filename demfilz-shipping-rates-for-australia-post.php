@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Demfilz Shipping Rates for Australia Post
  * Description:       Live Australia Post shipping rate calculation for WooCommerce, with an admin settings page for the API key and configurable options (origin, packaging, handling fees, markup, free shipping, fallback rates and caching).
- * Version:           1.0.0
+ * Version:           1.1.0
  * Author:            demfilz
  * Author URI:        https://demfilz.com/
  * License:           GPL-2.0-or-later
@@ -19,7 +19,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'DSRA_VERSION', '1.0.0' );
+define( 'DSRA_VERSION', '1.1.0' );
 define( 'DSRA_FILE', __FILE__ );
 define( 'DSRA_PATH', plugin_dir_path( __FILE__ ) );
 define( 'DSRA_URL', plugin_dir_url( __FILE__ ) );
